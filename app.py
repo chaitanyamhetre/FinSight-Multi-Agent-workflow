@@ -66,14 +66,14 @@ for key, default in {
 
 # ── Cached pipeline loader ─────────────────────────────────────────────────────
 @st.cache_resource(show_spinner="Loading pipeline (first run ~30s)...")
-def get_pipeline(groq_key: str, faiss_path: str):
-    """Load once, reuse across all reruns."""
+def get_pipeline(groq_key: str, sec_user_agent: str):
+    """Load once, reuse across all reruns. 10-Ks are fetched from EDGAR on demand."""
     from src.config import FinSightConfig
     from src.workflow import build_pipeline
 
     config = FinSightConfig(
         groq_api_key=groq_key,
-        faiss_index_path=faiss_path,
+        sec_user_agent=sec_user_agent,
     )
     return build_pipeline(config)
 
@@ -89,9 +89,11 @@ with st.sidebar:
 
     st.markdown('<div class="section-header">Configuration</div>', unsafe_allow_html=True)
     groq_key   = st.text_input("Groq API Key", type="password", placeholder="gsk_...")
-    faiss_path = st.text_input(
-        "FAISS Index Path",
-        value="/content/drive/MyDrive/FinSight/faiss_index",
+    sec_agent  = st.text_input(
+        "SEC User-Agent",
+        value=os.getenv("SEC_USER_AGENT", ""),
+        placeholder="Your Name you@example.com",
+        help="SEC EDGAR requires a contact email in the User-Agent header.",
     )
 
     st.markdown('<div class="section-header">Analysis Target</div>', unsafe_allow_html=True)
@@ -108,7 +110,7 @@ with st.sidebar:
 <div style='color:#8b949e;font-size:12px;line-height:1.6'>
 <b style='color:#58a6ff'>Pipeline</b><br>
 📰 NewsAgent → DuckDuckGo<br>
-📄 RAGAgent → FAISS + 10-K<br>
+📄 RAGAgent → SEC EDGAR 10-K · hybrid search<br>
 📊 AnalystAgent → yfinance<br>
 ✍️ ReportAgent → Groq LLaMA
 </div>""", unsafe_allow_html=True)
@@ -131,53 +133,59 @@ st.markdown("---")
 if run_btn:
     if not groq_key:
         st.error("⚠️ Please enter your Groq API key in the sidebar.")
+    elif "@" not in sec_agent:
+        st.error("⚠️ Please enter a SEC User-Agent with your email (required by SEC EDGAR).")
     else:
         # Load pipeline (cached after first call)
-        pipeline = get_pipeline(groq_key, faiss_path)
+        pipeline = get_pipeline(groq_key, sec_agent)
         st.session_state["pipeline"] = pipeline
 
         progress = st.progress(0, text="Starting agents...")
         status   = st.empty()
 
+        NODE_LABELS = {
+            "router":        "🧭 Router chose the agents",
+            "news_fetcher":  "📰 News fetched & analysed",
+            "rag_agent":     "📄 10-K retrieved & summarised",
+            "analyst_agent": "📊 Live financials & ratios pulled",
+            "report_writer": "✍️ Memo written",
+            "critic":        "🔎 Critic reviewed the memo",
+        }
+
         try:
-            # ── Step 1: News ──────────────────────────────────────────────
-            progress.progress(10, text="📰 Fetching & analysing news...")
-            status.info("📰 NewsAgent running...")
-            news_result = pipeline.news_agent.run(final_ticker)
+            # Run the real LangGraph pipeline; the selected data agents run in
+            # parallel and the critic can send the memo back for revision.
+            state, seen = {}, 0
+            for state in pipeline.stream(final_ticker):
+                trace = state.get("trace", [])
+                if len(trace) == seen:
+                    continue
+                seen = len(trace)
+                plan  = state.get("plan") or {}
+                total = 3 + sum(plan.values())          # router + writer + critic + data agents
+                label = " · ".join(NODE_LABELS.get(t["node"], t["node"]) for t in trace[-2:])
+                progress.progress(min(95, int(100 * seen / max(total, 1))), text=label)
+                status.info(f"{trace[-1]['node']} → {trace[-1]['status']} ({trace[-1]['seconds']}s)")
 
-            # ── Step 2: RAG ───────────────────────────────────────────────
-            progress.progress(35, text="📄 Running RAG over 10-K documents...")
-            status.info("📄 RAGAgent running...")
-            rag_result = pipeline.rag_agent.summarise(final_ticker)
-
-            # ── Step 3: Financials ────────────────────────────────────────
-            progress.progress(60, text="📊 Pulling live financials & ratios...")
-            status.info("📊 AnalystAgent running...")
-            financial_data = pipeline.analyst_agent.run(final_ticker)
-            stock_data     = pipeline.analyst_agent.get_raw_stock_data(final_ticker)
-            ratios         = pipeline.analyst_agent.get_raw_ratios(final_ticker)
-
-            # ── Step 4: Memo ──────────────────────────────────────────────
-            progress.progress(85, text="✍️ Writing investment memo...")
-            status.info("✍️ ReportAgent running...")
-            memo = pipeline.report_agent.run(
-                ticker=final_ticker,
-                news=news_result,
-                rag_context=rag_result,
-                financial_data=financial_data,
-            )
+            if not state.get("report"):
+                raise RuntimeError("; ".join(state.get("errors", [])) or "No report produced.")
 
             # ── Store results ─────────────────────────────────────────────
             st.session_state["result"] = {
-                "report":         memo,
-                "news":           news_result,
-                "rag_context":    rag_result,
-                "financial_data": financial_data,
+                "report":         state["report"],
+                "news":           state.get("news", ""),
+                "rag_context":    state.get("rag_context", ""),
+                "rag_sources":    state.get("rag_sources", []),
+                "financial_data": state.get("financial_data", ""),
+                "critique":       state.get("critique", {}),
+                "errors":         state.get("errors", []),
+                "trace":          state.get("trace", []),
+                "revisions":      state.get("revisions", 0),
             }
-            st.session_state["stock_data"]     = stock_data
-            st.session_state["ratios"]          = ratios
-            st.session_state["chat_history"]    = []
-            st.session_state["current_ticker"]  = final_ticker
+            st.session_state["stock_data"]     = state.get("stock_data") or {}
+            st.session_state["ratios"]         = state.get("ratios") or {}
+            st.session_state["chat_history"]   = []
+            st.session_state["current_ticker"] = final_ticker
 
             progress.progress(100, text="✅ Analysis complete!")
             status.success(f"✅ FinSight analysis for **{final_ticker}** is ready!")
@@ -218,9 +226,9 @@ if st.session_state["result"]:
 
     cols  = st.columns(5)
     cards = [
-        ("Current Price",  f"${stock_data['current_price']}",          pct_color(ratios.get("revenue_growth", 0))),
-        ("Market Cap",     fmt_large(stock_data["market_cap"]),         ""),
-        ("P/E (Trailing)", str(stock_data["pe_ratio"]),                 ""),
+        ("Current Price",  f"${stock_data.get('current_price','N/A')}",          pct_color(ratios.get("revenue_growth", 0))),
+        ("Market Cap",     fmt_large(stock_data.get("market_cap","N/A")),         ""),
+        ("P/E (Trailing)", str(stock_data.get("pe_ratio","N/A")),                 ""),
         ("Profit Margin",  f"{ratios.get('profit_margin','N/A')}%",     ""),
         ("Revenue Growth", f"{ratios.get('revenue_growth','N/A')}%",    pct_color(ratios.get("earnings_growth", 0))),
     ]
@@ -251,6 +259,30 @@ if st.session_state["result"]:
                 mime="text/markdown", use_container_width=True,
             )
         st.markdown(f'<div class="memo-box">{result["report"]}</div>', unsafe_allow_html=True)
+
+        # ── Agent run details: routing trace, critic verdict, failures ────
+        crit = result.get("critique") or {}
+        if result.get("errors"):
+            st.warning("Some agents failed; the memo notes the missing data:\n\n- "
+                       + "\n- ".join(result["errors"]))
+        if crit and not crit.get("approved", True):
+            st.warning("The critic still had concerns after "
+                       f"{result.get('revisions', 0)} revision(s):\n\n- "
+                       + "\n- ".join(crit.get("issues", [])))
+        if result.get("rag_sources"):
+            with st.expander(f"📚 10-K sources ({len(result['rag_sources'])})"):
+                st.caption("Page numbers are approximate (taken from the filing's page breaks).")
+                for src in result["rag_sources"]:
+                    st.markdown(
+                        f"**{src['id']}** · {src['section']}"
+                        f"{' · ~p.' + str(src['page']) if src.get('page') else ''} · "
+                        f"[{src['company']} 10-K FY{src['fiscal_year']}]({src['url']})"
+                    )
+                    st.caption(src["snippet"] + "...")
+        with st.expander("🔍 Agent run details"):
+            st.caption(f"Critic: {'approved' if crit.get('approved', True) else 'not approved'}"
+                       f" · revisions: {result.get('revisions', 0)}")
+            st.dataframe(result.get("trace", []), use_container_width=True)
 
     # ── Tab 2: Ratios ─────────────────────────────────────────────────────────
     with tab2:

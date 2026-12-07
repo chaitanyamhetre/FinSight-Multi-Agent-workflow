@@ -10,10 +10,16 @@ Responsibilities:
 
 from __future__ import annotations
 
+import time
+
 import yfinance as yf
 from langchain_groq import ChatGroq
 
 from src.config import FinSightConfig
+
+
+class DataUnavailable(Exception):
+    """yfinance returned no usable data after all retries."""
 
 
 class AnalystAgent:
@@ -26,38 +32,64 @@ class AnalystAgent:
     # ── Public API ────────────────────────────────────────────────────────────
 
     def run(self, ticker: str) -> str:
+        """Formatted text block (see analyse() for the structured version)."""
+        return self.analyse(ticker)["text"]
+
+    def analyse(self, ticker: str) -> dict:
         """
-        Returns a formatted string containing:
-          - Core financial data (price, market cap, revenue, etc.)
-          - Detailed ratio table (valuation, profitability, liquidity, leverage, growth)
-          - LLM plain-language interpretation
+        One yfinance fetch (with retries) -> everything the UI and report need.
+
+        Returns:
+            {"text": str, "stock_data": dict, "ratios": dict}
+
+        Raises:
+            DataUnavailable if yfinance returns nothing usable after retries.
         """
         print(f"  [AnalystAgent] Pulling live data for {ticker}...")
-        stock_data = self._get_stock_data(ticker)
-        ratios     = self._calculate_ratios(ticker)
+        info       = self._fetch_info(ticker)
+        stock_data = self._get_stock_data(ticker, info)
+        ratios     = self._calculate_ratios(info)
 
         formatted_data   = self._format_stock_data(stock_data)
         formatted_ratios = self._format_ratios(ticker, ratios)
         llm_summary      = self._get_llm_interpretation(ticker, formatted_ratios)
 
-        return (
+        text = (
             f"{formatted_data}\n\n"
             f"{formatted_ratios}\n\n"
             f"LLM INTERPRETATION:\n{llm_summary}"
         )
+        return {"text": text, "stock_data": stock_data, "ratios": ratios}
 
     def get_raw_stock_data(self, ticker: str) -> dict:
-        """Expose raw stock data dict (used by Streamlit for metric cards)."""
-        return self._get_stock_data(ticker)
+        """Raw stock data dict (kept for backwards compatibility)."""
+        return self._get_stock_data(ticker, self._fetch_info(ticker))
 
     def get_raw_ratios(self, ticker: str) -> dict:
-        """Expose raw ratios dict (used by Streamlit for the ratios tab)."""
-        return self._calculate_ratios(ticker)
+        """Raw ratios dict (kept for backwards compatibility)."""
+        return self._calculate_ratios(self._fetch_info(ticker))
 
     # ── Private: data fetching ────────────────────────────────────────────────
 
-    def _get_stock_data(self, ticker: str) -> dict:
-        info = yf.Ticker(ticker).info
+    def _fetch_info(self, ticker: str) -> dict:
+        """yfinance .info with retry + backoff; validates the payload."""
+        attempts = self.config.fetch_retries + 1
+        last_err = "empty response"
+        for attempt in range(1, attempts + 1):
+            try:
+                info = yf.Ticker(ticker).info
+                if info and (info.get("currentPrice") or info.get("marketCap")):
+                    return info
+                last_err = "no price / market cap in response"
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+            if attempt < attempts:
+                wait = self.config.fetch_backoff_s * attempt
+                print(f"  [AnalystAgent] attempt {attempt} failed ({last_err}); retry in {wait:.1f}s")
+                time.sleep(wait)
+        raise DataUnavailable(f"yfinance data for {ticker} unavailable: {last_err}")
+
+    def _get_stock_data(self, ticker: str, info: dict) -> dict:
         return {
             "ticker":           ticker,
             "company_name":     info.get("longName", "N/A"),
@@ -74,13 +106,14 @@ class AnalystAgent:
             "52_week_low":      info.get("fiftyTwoWeekLow", "N/A"),
         }
 
-    def _calculate_ratios(self, ticker: str) -> dict:
-        info   = yf.Ticker(ticker).info
+    def _calculate_ratios(self, info: dict) -> dict:
         ratios = {}
         try:
+            # Missing fields are left OUT of the dict (rendered as "N/A")
+            # instead of being silently turned into 0.
             def _r(key, multiplier=1):
-                val = info.get(key, 0) or 0
-                return round(val * multiplier, 2)
+                val = info.get(key)
+                return None if val is None else round(val * multiplier, 2)
 
             ratios["pe_ratio"]         = _r("trailingPE")
             ratios["forward_pe"]       = _r("forwardPE")
@@ -97,6 +130,7 @@ class AnalystAgent:
             ratios["revenue_growth"]   = _r("revenueGrowth",   100)
             ratios["earnings_growth"]  = _r("earningsGrowth",  100)
             ratios["dividend_yield"]   = _r("dividendYield",   100)
+            ratios = {k: v for k, v in ratios.items() if v is not None}
         except Exception as e:
             print(f"  [AnalystAgent] Ratio calculation warning: {e}")
         return ratios

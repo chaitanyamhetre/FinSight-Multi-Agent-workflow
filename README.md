@@ -16,7 +16,7 @@
 FinSight takes a stock ticker (e.g. `AAPL`, `TSLA`) and automatically:
 
 1. **Fetches & analyses** the latest news headlines via DuckDuckGo
-2. **Retrieves insights** from SEC 10-K annual reports using RAG (FAISS + HuggingFace embeddings)
+2. **Retrieves insights** from the company's latest SEC 10-K, fetched on demand from EDGAR for any ticker, using section-aware hybrid RAG with citations
 3. **Pulls live financials** — price, P/E, margins, growth, ratios via yfinance
 4. **Writes a structured investment memo** with executive summary, risks, valuation, and Buy/Hold/Sell recommendation
 
@@ -56,7 +56,7 @@ All via a clean Streamlit UI with metric cards, tabs, and a follow-up Q&A chat i
 | Agent | Tool | Output |
 |---|---|---|
 | News Fetcher | DuckDuckGo Search | Raw headlines + sentiment analysis |
-| RAG Agent | FAISS + MiniLM-L6-v2 | Key insights from 10-K filing |
+| RAG Agent | EDGAR 10-K + hybrid search (FAISS + BM25 + reranker) | Cited insights from the latest 10-K |
 | Analyst Agent | yfinance + Groq | Financial ratios + LLM interpretation |
 | Report Writer | Groq LLaMA 3.3 70B | Full investment memo in markdown |
 
@@ -92,11 +92,17 @@ cd finsight
 pip install -r requirements.txt
 ```
 
-### 3. Build the FAISS index (run once)
-Open `notebooks/FinSight_Pipeline.ipynb` in Google Colab and run the **Phase 2** cells to:
-- Load your 10-K PDFs
-- Chunk and embed them with HuggingFace MiniLM
-- Save the FAISS index to Google Drive
+### 3. Set your SEC contact (no index to build)
+10-Ks are fetched from SEC EDGAR the first time a ticker is analysed, then chunked,
+embedded and cached under `./.finsight_cache/<TICKER>/`. SEC's fair-access policy
+requires a User-Agent with your contact email:
+```bash
+export SEC_USER_AGENT="Your Name you@example.com"
+export GROQ_API_KEY="gsk_..."
+python cli.py --ingest NVDA     # optional smoke test: fetch, parse, index, sample retrievals
+```
+The first run for a ticker downloads the filing and the BGE models (a few minutes on CPU);
+later runs load the cache. After 30 days EDGAR is re-checked for a newer 10-K.
 
 ### 4. Launch the Streamlit app (Colab)
 ```python
@@ -145,8 +151,8 @@ finsight/
 |---|---|
 | LLM | Groq — LLaMA 3.3 70B Versatile |
 | Orchestration | LangGraph (StateGraph) |
-| RAG | FAISS + HuggingFace `all-MiniLM-L6-v2` |
-| Document loading | LangChain PyPDFLoader |
+| Filings | SEC EDGAR (ticker -> CIK -> latest 10-K), parsed with BeautifulSoup |
+| Retrieval | Hybrid: FAISS (BGE `bge-base-en-v1.5`) + BM25, Reciprocal Rank Fusion, `bge-reranker-base` |
 | Live data | yfinance |
 | News search | DuckDuckGo (LangChain tool) |
 | Frontend | Streamlit |
@@ -159,11 +165,12 @@ finsight/
 | Parameter | Where | Description |
 |---|---|---|
 | `GROQ_API_KEY` | Sidebar / env var | Your Groq API key |
-| FAISS index path | Sidebar | Path to saved FAISS index |
+| `SEC_USER_AGENT` | Sidebar / env var | Contact string required by SEC EDGAR |
 | Ticker | Sidebar | Stock ticker symbol |
 
-Supported tickers with RAG (10-K loaded): `AAPL`, `TSLA`  
-Supported tickers for live data only: any valid yfinance ticker (`MSFT`, `GOOGL`, `AMZN`, etc.)
+RAG works for any ticker that files a 10-K with the SEC. Foreign private issuers (20-F/40-F) have
+no 10-K: the memo then says the annual-report section is unavailable and continues with news and
+live data. Live data works for any valid yfinance ticker.
 
 ---
 
@@ -255,7 +262,7 @@ A conversational Q&A interface powered by **RAG over the 10-K annual report**. U
 - How has AAPL's cash flow changed year over year?
 - What is AAPL's strategy for the next 3 years?
 
-All answers are grounded in the actual SEC filing — not hallucinated — using FAISS similarity search filtered to the selected company's document chunks.
+Answers are grounded in the company's actual 10-K using hybrid retrieval, and each cites its passages as `[S#]` with the 10-K item and approximate page.
 
 ---
 
@@ -271,8 +278,85 @@ The final section of the Investment Memo delivers a **data-driven Buy / Hold / S
 
 ---
 
-> 💡 **Tip:** For best results, ensure the FAISS index contains the 10-K for your selected ticker. Live financial data and news work for any valid yfinance ticker even without a 10-K loaded.
+> 💡 **Tip:** The first analysis of a new ticker is slower because the 10-K is downloaded and indexed once; after that it is served from the local cache.
 
 ---
 
+## Agentic workflow (v2)
 
+The pipeline is a LangGraph state graph with routing, parallel fan-out and a
+self-correction loop, not a fixed sequence.
+
+```mermaid
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	router(router)
+	news_fetcher(news_fetcher)
+	rag_agent(rag_agent)
+	analyst_agent(analyst_agent)
+	report_writer(report_writer)
+	critic(critic)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> router;
+	analyst_agent --> report_writer;
+	news_fetcher --> report_writer;
+	rag_agent --> report_writer;
+	report_writer --> critic;
+	router -.-> news_fetcher;
+	router -.-> rag_agent;
+	router -.-> analyst_agent;
+	router -.-> report_writer;
+	critic -. revise .-> report_writer;
+	critic -. end .-> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
+```
+
+| Node | Role |
+|---|---|
+| `router` | Supervisor. No query means full memo. A specific question means an LLM picks the minimum agents. Deterministic guards skip RAG for tickers without an indexed 10-K. |
+| `news_fetcher` / `rag_agent` / `analyst_agent` | Selected agents run **in parallel**. Each catches its own failure and records it in state, so the memo notes the gap instead of crashing. `analyst_agent` retries yfinance with backoff. |
+| `report_writer` | Writes the 7-section memo, or a short answer to the user's question. |
+| `critic` | Checks sections are present, finds numbers not present in any source, and runs an LLM review against the sources. Rejected drafts go back to the writer with concrete issues, up to `max_revisions`. |
+
+Every node appends to `state["trace"]` (node, status, seconds, note), which the
+UI shows under "Agent run details" and which later feeds latency/failure metrics.
+
+```bash
+python cli.py AAPL                                      # full memo
+python cli.py AAPL --query "What are the main risks?"   # routed question
+python cli.py --graph                                   # print the Mermaid diagram
+pytest tests                                            # orchestration tests (no API keys)
+```
+
+## Retrieval pipeline (v3)
+
+```
+ticker ─► EDGAR (CIK, latest 10-K) ─► parse HTML ─► section-aware chunks ─► embed ─► cache
+                                         │                 │
+                                  Items 1, 1A, 7, 8...   header + metadata per chunk
+                                  page breaks, tables    (ticker, FY, item, page, URL)
+
+question ─┬─► dense (FAISS, BGE) ──┐
+          └─► BM25 (exact terms) ──┴─► RRF fusion ─► cross-encoder rerank ─► top-k ─► LLM with [S#] citations
+```
+
+| Piece | What it does |
+|---|---|
+| `src/rag/edgar.py` | Ticker -> CIK -> latest original 10-K. Sends the required User-Agent, throttles requests, retries on 429/5xx. |
+| `src/rag/parser.py` | Cleans inline-XBRL HTML, renders tables as `cell \| cell` rows, splits into 10-K items, estimates pages from CSS page breaks. |
+| `src/rag/chunker.py` | Chunks never cross a section boundary; each chunk has a context header and full metadata. |
+| `src/rag/retriever.py` | Dense + BM25 -> Reciprocal Rank Fusion -> optional cross-encoder rerank. Optional section filter, widened automatically if it matches nothing. |
+| `src/rag/service.py` | Fetch/parse/chunk/embed once per ticker, cache on disk, refresh after `filing_ttl_days`, fall back to the cache if EDGAR is unreachable. |
+| `src/agents/rag_agent.py` | **Memo:** one targeted query per topic (segments, performance, cash flow, risks, strategy), each restricted to the 10-K items where that topic lives. **Question:** hybrid search. Both return cited answers with a SOURCES list. |
+
+Page numbers are approximate: they come from the filing's CSS page breaks, not printed folios.
+If a filing has no page breaks, citations show the section only.
+
+## Evaluation (`evals/`)
+
+Retrieval metrics (hit@k, MRR, evidence recall) across dense / BM25 / hybrid / hybrid+rerank, chunk size
+and embedding model; Ragas generation metrics; end-to-end pipeline checks (cost, latency, citation
+validity, critic loop, no-RAG baseline); and router accuracy. Everything runs on real filings and gold
+questions you approve. See [`evals/README.md`](evals/README.md) for the workflow.

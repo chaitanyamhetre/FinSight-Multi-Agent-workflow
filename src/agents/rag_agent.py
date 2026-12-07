@@ -1,26 +1,66 @@
 """
 FinSight — RAG Agent
 
-Responsibilities:
-  1. Accept a ticker + question
-  2. Filter the FAISS index to only the relevant company's chunks
-  3. Run a LangChain RAG chain and return the answer
+Answers from the company's latest 10-K, fetched from SEC EDGAR on demand (any
+ticker that files a 10-K), with every claim traceable to a section and page.
+
+  summarise_with_sources()   multi-query retrieval for the investment memo:
+                             one targeted query per topic (segments, performance,
+                             cash flow, risks, strategy), each restricted to the
+                             10-K items where that topic lives
+  run_with_sources()         hybrid retrieval for a free-form question
+
+Context chunks are labelled [S1], [S2], ... and the LLM must cite them inline.
+The answer is returned with a SOURCES list (item, approx. page, filing URL).
 """
 
 from __future__ import annotations
 
-from langchain_community.vectorstores import FAISS
-from langchain_core.output_parsers import StrOutputParser
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
+import re
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence
+
+from langchain_core.documents import Document
 from langchain_groq import ChatGroq
 
 from src.config import FinSightConfig
+from src.rag.edgar import FilingNotFound
+from src.rag.service import FilingService
 
 
-_RAG_PROMPT = ChatPromptTemplate.from_template("""
-You are a financial analyst. Use the following context from the annual report to answer the question.
-If you don't know the answer, say so clearly.
+@dataclass(frozen=True)
+class Topic:
+    name:     str
+    query:    str
+    sections: Sequence[str]
+
+
+MEMO_TOPICS: List[Topic] = [
+    Topic("Business & revenue segments",
+          "What products and services does the company sell, and how is revenue split "
+          "by segment, product line or geography?", ["1", "7"]),
+    Topic("Financial performance",
+          "Year-over-year change in revenue, gross margin, operating income and net "
+          "income, and what drove those changes", ["7"]),
+    Topic("Cash flow & liquidity",
+          "Operating cash flow, capital expenditures, share repurchases, dividends, "
+          "debt and liquidity position", ["7", "8"]),
+    Topic("Key risks",
+          "The most significant risk factors facing the business", ["1A"]),
+    Topic("Strategy, competition & outlook",
+          "Company strategy, growth drivers, competitive position and management's outlook",
+          ["1", "7"]),
+]
+
+
+_QA_PROMPT = """
+You are a financial analyst. Answer the question using ONLY the numbered context
+passages from the company's 10-K annual report.
+
+Rules:
+- Cite the passages you use inline, like [S1] or [S2][S4].
+- If the context does not contain the answer, say so clearly. Do not guess.
+- Quote figures exactly as they appear.
 
 Context:
 {context}
@@ -28,68 +68,162 @@ Context:
 Question: {question}
 
 Answer:
-""")
+""".strip()
+
+_SUMMARY_PROMPT = """
+You are a financial analyst. Using ONLY the numbered 10-K passages below, write
+findings for {company} ({ticker}), organised under exactly these headings:
+{headings}
+
+Rules:
+- 2-5 concise bullets per heading.
+- Cite the passages you use inline, like [S1] or [S2][S4].
+- Quote figures exactly as they appear; do not compute new numbers.
+- If a heading has no supporting passages, write "Not found in the retrieved 10-K text."
+
+Context:
+{context}
+""".strip()
 
 
-def _format_docs(docs) -> str:
-    return "\n\n".join(doc.page_content for doc in docs)
+@dataclass
+class RAGAnswer:
+    ticker:    str
+    text:      str
+    sources:   List[dict] = field(default_factory=list)
+    available: bool = True
+    # Every passage the LLM was shown (not just the cited ones), for evaluation.
+    contexts:  List[str] = field(default_factory=list)
+
+    def formatted(self) -> str:
+        """Answer plus a SOURCES block: the form the report writer consumes."""
+        if not self.sources:
+            return self.text
+        lines = [
+            f"{s['id']}: {s['company']} 10-K FY{s['fiscal_year']} (filed {s['filing_date']}), "
+            f"{s['section']}{_page_suffix(s)} - {s['url']}"
+            for s in self.sources
+        ]
+        return f"{self.text}\n\nSOURCES\n" + "\n".join(lines)
+
+
+def _body(doc: Document) -> str:
+    """Chunk text without its one-line context header."""
+    return doc.page_content.split("\n", 1)[1] if "\n" in doc.page_content else doc.page_content
+
+
+def _page_suffix(meta: dict) -> str:
+    return f", ~p.{meta['page']}" if meta.get("page") else ""
+
+
+def _section_label(meta: dict) -> str:
+    return "Full document" if meta.get("item") == "FULL" else f"Item {meta['item']}: {meta['section_title']}"
+
+
+def _cited_ids(text: str) -> set[int]:
+    groups = re.findall(r"\[([^\]]*S\d+[^\]]*)\]", text)
+    return {int(n) for g in groups for n in re.findall(r"S(\d+)", g)}
 
 
 class RAGAgent:
-    """Retrieves relevant passages from 10-K filings and answers questions."""
+    """Retrieves 10-K passages (hybrid search) and answers with citations."""
 
-    def __init__(self, vectorstore: FAISS, llm: ChatGroq, config: FinSightConfig):
-        self.vectorstore = vectorstore
-        self.llm         = llm
-        self.config      = config
+    def __init__(self, filings: FilingService, llm: ChatGroq, config: FinSightConfig):
+        self.filings = filings
+        self.llm     = llm
+        self.config  = config
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def run(self, ticker: str, question: str) -> str:
-        """
-        Answer a question grounded in the 10-K for the given ticker.
-
-        Falls back gracefully if the ticker has no 10-K in the index.
-        """
+    def run_with_sources(self, ticker: str, question: str) -> RAGAnswer:
         ticker = ticker.upper()
+        index, unavailable = self._index_or_unavailable(ticker)
+        if unavailable:
+            return unavailable
 
-        if ticker not in self.config.rag_supported_tickers:
-            return (
-                f"No 10-K document is loaded for {ticker}. "
-                f"RAG is currently supported for: "
-                f"{', '.join(self.config.rag_supported_tickers)}."
-            )
+        print(f"  [RAGAgent] Hybrid retrieval for {ticker}: {question[:60]}...")
+        docs = index.retriever.search(
+            question, k=self.config.rag_question_k,
+            mode=self.config.rag_search_mode, rerank=self.config.rag_use_reranker)
+        labelled = self._label(docs)
+        context  = "\n\n".join(f"[{sid}] ({_section_label(d.metadata)}{_page_suffix(d.metadata)})\n{_body(d)}"
+                               for sid, d in labelled)
+        text = self.llm.invoke(_QA_PROMPT.format(context=context, question=question)).content
+        return RAGAnswer(ticker, text, self._sources(labelled, text),
+                         contexts=[_body(d) for _, d in labelled])
 
-        print(f"  [RAGAgent] Retrieving context for {ticker}...")
-        company = self._ticker_to_company_key(ticker)
-        chain   = self._build_chain(company)
-        return chain.invoke(question)
+    def summarise_with_sources(self, ticker: str) -> RAGAnswer:
+        """Multi-query retrieval: one targeted search per memo topic."""
+        ticker = ticker.upper()
+        index, unavailable = self._index_or_unavailable(ticker)
+        if unavailable:
+            return unavailable
+
+        print(f"  [RAGAgent] Multi-query retrieval for {ticker} ({len(MEMO_TOPICS)} topics)...")
+        seen: Dict[str, str] = {}                  # chunk_id -> source id
+        labelled: list[tuple[str, Document]] = []
+        blocks: list[str] = []
+        for topic in MEMO_TOPICS:
+            hits = index.retriever.search(
+                topic.query, k=self.config.rag_per_query_k, sections=topic.sections,
+                mode=self.config.rag_search_mode, rerank=self.config.rag_use_reranker)
+            parts = []
+            for d in hits:
+                cid = d.metadata["chunk_id"]
+                if cid not in seen:                # a chunk can answer several topics
+                    seen[cid] = f"S{len(seen) + 1}"
+                    labelled.append((seen[cid], d))
+                    parts.append(f"[{seen[cid]}] ({_section_label(d.metadata)}"
+                                 f"{_page_suffix(d.metadata)})\n{_body(d)}")
+                else:
+                    parts.append(f"(see [{seen[cid]}] above)")
+            blocks.append(f"### {topic.name}\n" + "\n\n".join(parts))
+
+        prompt = _SUMMARY_PROMPT.format(
+            company=index.company, ticker=ticker,
+            headings="\n".join(f"- {t.name}" for t in MEMO_TOPICS),
+            context="\n\n".join(blocks),
+        )
+        text = self.llm.invoke(prompt).content
+        return RAGAnswer(ticker, text, self._sources(labelled, text),
+                         contexts=[_body(d) for _, d in labelled])
+
+    # Back-compat: plain strings (answer + SOURCES block)
+    def run(self, ticker: str, question: str) -> str:
+        return self.run_with_sources(ticker, question).formatted()
 
     def summarise(self, ticker: str) -> str:
-        """Convenience wrapper: summarise financial performance and risks."""
-        return self.run(
-            ticker,
-            f"Summarize the financial performance and key risks for {ticker}."
-        )
+        return self.summarise_with_sources(ticker).formatted()
 
-    # ── Private helpers ───────────────────────────────────────────────────────
+    # ── Helpers ───────────────────────────────────────────────────────────────
 
-    def _ticker_to_company_key(self, ticker: str) -> str:
-        """Map ticker symbol to the metadata key stored in FAISS."""
-        mapping = {"AAPL": "apple", "TSLA": "tesla"}
-        return mapping.get(ticker, ticker.lower())
+    def _index_or_unavailable(self, ticker: str):
+        allowed = self.config.rag_supported_tickers
+        if allowed is not None and ticker not in allowed:
+            return None, RAGAnswer(ticker, f"Annual-report search is restricted to: "
+                                           f"{', '.join(allowed)}.", available=False)
+        try:
+            return self.filings.get(ticker), None
+        except FilingNotFound as e:                # expected: no 10-K, not an error
+            return None, RAGAnswer(ticker, f"No annual report (10-K) available for {ticker}: {e}",
+                                   available=False)
 
-    def _build_chain(self, company_key: str):
-        retriever = self.vectorstore.as_retriever(
-            search_type="similarity",
-            search_kwargs={
-                "k":      self.config.rag_top_k,
-                "filter": {"company": company_key},
-            },
-        )
-        return (
-            {"context": retriever | _format_docs, "question": RunnablePassthrough()}
-            | _RAG_PROMPT
-            | self.llm
-            | StrOutputParser()
-        )
+    @staticmethod
+    def _label(docs: Sequence[Document]) -> list[tuple[str, Document]]:
+        return [(f"S{i}", d) for i, d in enumerate(docs, 1)]
+
+    @staticmethod
+    def _sources(labelled: Sequence[tuple[str, Document]], answer: str) -> List[dict]:
+        cited = _cited_ids(answer)
+        out = []
+        for sid, d in labelled:
+            if cited and int(sid[1:]) not in cited:
+                continue                            # only list what the answer cites
+            m = d.metadata
+            out.append({
+                "id": sid, "company": m["company"], "fiscal_year": m["fiscal_year"],
+                "filing_date": m["filing_date"], "section": _section_label(m),
+                "page": m["page"], "url": m["source_url"],
+                "snippet": _body(d)[:240],
+            })
+        return out

@@ -1,0 +1,7 @@
+# Extra dependencies for the evaluation scripts in evals/
+# Install with: pip install -r requirements-eval.txt
+-r requirements.txt
+
+# Pinned: the Ragas metric API moves between releases. evals/ is written for 0.4.x
+# (classic ragas.metrics classes + evaluate()).
+ragas==0.4.3

@@ -9,6 +9,8 @@ Responsibilities:
 
 from __future__ import annotations
 
+import datetime
+
 from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_groq import ChatGroq
 
@@ -51,7 +53,7 @@ class NewsAgent:
     def _fetch_news(self, ticker: str, company_name: str) -> str:
         query = (
             f"{company_name} {ticker} stock news latest "
-            f"{self.config.news_query_year}"
+            f"{self.config.news_query_year or datetime.date.today().year}"
         )
         return self.search.run(query)
 

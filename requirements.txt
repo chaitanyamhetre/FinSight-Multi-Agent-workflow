@@ -3,19 +3,24 @@
 
 # Core LLM & orchestration
 langchain==0.3.25
-langchain-core==0.3.58
+langchain-core>=0.3.58,<0.4
 langchain-community==0.3.23
-langchain-huggingface==0.1.2
 langchain-groq==0.2.4
 langgraph==0.2.74
 groq==0.9.0
+python-dotenv>=1.0
+numpy>=1.26,<2
+httpx==0.27.2
 
-# Vector store & embeddings
+# Vector store, embeddings, reranker (BGE models via sentence-transformers)
 faiss-cpu==1.8.0
 sentence-transformers==3.3.1
+rank-bm25==0.2.2
 
-# Document loading
-pypdf==5.1.0
+# SEC EDGAR ingestion
+requests==2.32.3
+beautifulsoup4==4.12.3
+lxml==5.3.0
 
 # Financial data
 yfinance==0.2.51
@@ -29,3 +34,4 @@ streamlit==1.40.2
 
 # Colab tunnel (Colab only)
 pyngrok==7.2.0
+pytest>=8.0
